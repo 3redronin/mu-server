@@ -23,14 +23,12 @@ class RequestBodyReaderInputStreamAdapter extends RequestBodyReader {
                 if (finished) {
                     return -1;
                 }
-                while (currentBuf == null || (currentBuf.readableBytes() == 0 && !receivedLast)) {
-                    waitForData();
-                }
-                if (currentBuf.readableBytes() == 0) {
+                ByteBuf buffer = waitForData();
+                if (buffer.readableBytes() == 0) {
                     afterConsumed();
                     return -1;
                 }
-                byte b = currentBuf.readByte();
+                byte b = buffer.readByte();
                 afterConsumed();
                 return b;
             }
@@ -58,15 +56,13 @@ class RequestBodyReaderInputStreamAdapter extends RequestBodyReader {
                 if (finished) {
                     return -1;
                 }
-                while (currentBuf == null || (currentBuf.readableBytes() == 0 && !receivedLast)) {
-                    waitForData();
-                }
-                if (currentBuf.readableBytes() == 0) {
+                ByteBuf buffer = waitForData();
+                if (buffer.readableBytes() == 0) {
                     afterConsumed();
                     return -1;
                 }
-                int actual = Math.min(len, currentBuf.readableBytes());
-                currentBuf.readBytes(b, off, actual);
+                int actual = Math.min(len, buffer.readableBytes());
+                buffer.readBytes(b, off, actual);
                 afterConsumed();
                 return actual;
             }
@@ -75,9 +71,9 @@ class RequestBodyReaderInputStreamAdapter extends RequestBodyReader {
         @Override
         public long skip(long n) throws IOException {
             synchronized (lock) {
-                waitForData();
-                int toSkip = Math.min((int) n, currentBuf.readableBytes());
-                currentBuf.skipBytes(toSkip);
+                ByteBuf buffer = waitForData();
+                int toSkip = Math.min((int) n, buffer.readableBytes());
+                buffer.skipBytes(toSkip);
                 afterConsumed();
                 return toSkip;
             }
@@ -151,7 +147,8 @@ class RequestBodyReaderInputStreamAdapter extends RequestBodyReader {
     public void onRequestBodyRead0(ByteBuf content, boolean last, DoneCallback callback) {
         synchronized (lock) {
 
-            if (userClosed) {
+            // An empty intermediate chunk has nothing for the stream to consume.
+            if (userClosed || (!last && !content.isReadable())) {
                 try {
                     callback.onComplete(null);
                 } catch (Exception ignored) {
@@ -190,15 +187,15 @@ class RequestBodyReaderInputStreamAdapter extends RequestBodyReader {
         }
     }
 
-    private void waitForData() throws IOException {
+    private ByteBuf waitForData() throws IOException {
 
         throwIfErrored();
-        if (currentBuf != null) {
-            return;
-        }
         try {
-            lock.wait();
-            throwIfErrored();
+            while (currentBuf == null) {
+                lock.wait();
+                throwIfErrored();
+            }
+            return currentBuf;
         } catch (InterruptedException e) {
             DoneCallback cb = this.currentCallback;
             if (cb != null) {

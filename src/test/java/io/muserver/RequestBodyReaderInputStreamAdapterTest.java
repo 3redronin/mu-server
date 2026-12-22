@@ -1,11 +1,20 @@
 package io.muserver;
 
+import io.netty.buffer.Unpooled;
 import jakarta.ws.rs.ClientErrorException;
 import okhttp3.MediaType;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okhttp3.internal.concurrent.TaskRunner;
+import okhttp3.internal.http2.Header;
+import okhttp3.internal.http2.Http2Connection;
+import okhttp3.internal.http2.Http2Stream;
+import okhttp3.internal.platform.Platform;
+import okio.Buffer;
 import okio.BufferedSink;
+import okio.Okio;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.client.api.Result;
 import org.eclipse.jetty.client.util.InputStreamContentProvider;
@@ -13,12 +22,18 @@ import org.junit.After;
 import org.junit.Test;
 import scaffolding.*;
 
+import javax.net.ssl.SSLSocket;
 import java.io.*;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -26,12 +41,101 @@ import static io.muserver.MuServerBuilder.httpServer;
 import static io.muserver.MuServerBuilder.httpsServer;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
+import static org.junit.Assert.assertThrows;
 import static scaffolding.ClientUtils.*;
 import static scaffolding.MuAssert.assertEventually;
 import static scaffolding.MuAssert.assertNotTimedOut;
 
 public class RequestBodyReaderInputStreamAdapterTest {
     private MuServer server;
+
+    @Test(timeout = 20000)
+    public void http2InputStreamReadsAcrossAnEmptyDataFrame() throws Exception {
+        server = httpsServer()
+            .withHttp2Config(Http2ConfigBuilder.http2Enabled())
+            .addHandler(Method.POST, "/", (request, response, pathParams) -> {
+                try (InputStream body = request.inputStream().get()) {
+                    response.write(new String(Mutils.toByteArray(body, 1024), StandardCharsets.UTF_8));
+                }
+            })
+            .start();
+
+        // Use OkHttp's frame API because a zero-byte RequestBody write can be buffered away.
+        URI uri = server.uri();
+        try (SSLSocket socket = (SSLSocket) client.sslSocketFactory().createSocket(uri.getHost(), uri.getPort())) {
+            socket.setSoTimeout(10000);
+            Platform.get().configureTlsExtensions(socket, uri.getHost(), Collections.singletonList(Protocol.HTTP_2));
+            socket.startHandshake();
+            assertThat(Platform.get().getSelectedProtocol(socket), is("h2"));
+
+            try (Http2Connection connection = new Http2Connection.Builder(true, TaskRunner.INSTANCE).socket(socket).build()) {
+                connection.start();
+                Http2Stream stream = connection.newStream(Arrays.asList(
+                    new Header(":method", "POST"),
+                    new Header(":scheme", "https"),
+                    new Header(":authority", uri.getAuthority()),
+                    new Header(":path", "/")
+                ), true);
+                stream.readTimeout().timeout(10, TimeUnit.SECONDS);
+                connection.writeData(stream.getId(), false, new Buffer().writeUtf8("Hello"), 5);
+                connection.writeData(stream.getId(), false, new Buffer(), 0);
+                connection.writeData(stream.getId(), true, new Buffer().writeUtf8("World"), 5);
+                connection.flush();
+
+                assertThat(stream.takeHeaders().get(":status"), is("200"));
+                assertThat(Okio.buffer(stream.getSource()).readUtf8(), is("HelloWorld"));
+            }
+        }
+    }
+
+    @Test
+    public void emptyIntermediateChunksAreAcknowledgedWithoutEndingTheStream() throws Exception {
+        RequestBodyReaderInputStreamAdapter reader = new RequestBodyReaderInputStreamAdapter(100);
+        AtomicLong emptyChunksCompleted = new AtomicLong();
+        DoneCallback completeEmptyChunk = error -> {
+            assertThat(error, is(nullValue()));
+            emptyChunksCompleted.incrementAndGet();
+        };
+        reader.onRequestBodyRead(Unpooled.EMPTY_BUFFER, false, completeEmptyChunk);
+        reader.onRequestBodyRead(Unpooled.EMPTY_BUFFER, false, completeEmptyChunk);
+        assertThat(emptyChunksCompleted.get(), is(2L));
+        assertThat(reader.completed(), is(false));
+
+        reader.onRequestBodyRead(Unpooled.wrappedBuffer(new byte[]{1, 2}), false,
+            error -> assertThat(error, is(nullValue())));
+        InputStream stream = reader.inputStream();
+        assertThat(stream.read(), is(1));
+        byte[] bytes = new byte[1];
+        assertThat(stream.read(bytes, 0, bytes.length), is(1));
+        assertThat(bytes, equalTo(new byte[]{2}));
+
+        reader.onRequestBodyRead(Unpooled.EMPTY_BUFFER, true, completeEmptyChunk);
+        assertThat(stream.read(bytes, 0, bytes.length), is(-1));
+        assertThat(stream.read(), is(-1));
+        assertThat(emptyChunksCompleted.get(), is(3L));
+        assertThat(reader.completed(), is(true));
+    }
+
+    @Test
+    public void readsRemainInterruptibleAfterAnEmptyIntermediateChunk() throws Exception {
+        for (boolean bulk : new boolean[]{false, true}) {
+            RequestBodyReaderInputStreamAdapter reader = new RequestBodyReaderInputStreamAdapter(100);
+            reader.onRequestBodyRead(Unpooled.EMPTY_BUFFER, false, error -> assertThat(error, nullValue()));
+            InputStream stream = reader.inputStream();
+            FutureTask<Integer> read = new FutureTask<>(() -> bulk ? stream.read(new byte[1], 0, 1) : stream.read());
+            Thread thread = new Thread(read);
+            thread.setDaemon(true);
+            thread.start();
+            try {
+                assertEventually(thread::getState, is(Thread.State.WAITING));
+            } finally {
+                thread.interrupt();
+            }
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> read.get(5, TimeUnit.SECONDS));
+            assertThat(failure.getCause(), instanceOf(InterruptedIOException.class));
+        }
+    }
 
     @Test
     public void largeBodiesCanBeStreamed() throws IOException {
