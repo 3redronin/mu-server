@@ -3,18 +3,10 @@ package io.muserver;
 import io.netty.buffer.Unpooled;
 import jakarta.ws.rs.ClientErrorException;
 import okhttp3.MediaType;
-import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
-import okhttp3.internal.concurrent.TaskRunner;
-import okhttp3.internal.http2.Header;
-import okhttp3.internal.http2.Http2Connection;
-import okhttp3.internal.http2.Http2Stream;
-import okhttp3.internal.platform.Platform;
-import okio.Buffer;
 import okio.BufferedSink;
-import okio.Okio;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.client.api.Result;
 import org.eclipse.jetty.client.util.InputStreamContentProvider;
@@ -22,13 +14,10 @@ import org.junit.After;
 import org.junit.Test;
 import scaffolding.*;
 
-import javax.net.ssl.SSLSocket;
 import java.io.*;
-import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -60,32 +49,7 @@ public class RequestBodyReaderInputStreamAdapterTest {
             })
             .start();
 
-        // Use OkHttp's frame API because a zero-byte RequestBody write can be buffered away.
-        URI uri = server.uri();
-        try (SSLSocket socket = (SSLSocket) client.sslSocketFactory().createSocket(uri.getHost(), uri.getPort())) {
-            socket.setSoTimeout(10000);
-            Platform.get().configureTlsExtensions(socket, uri.getHost(), Collections.singletonList(Protocol.HTTP_2));
-            socket.startHandshake();
-            assertThat(Platform.get().getSelectedProtocol(socket), is("h2"));
-
-            try (Http2Connection connection = new Http2Connection.Builder(true, TaskRunner.INSTANCE).socket(socket).build()) {
-                connection.start();
-                Http2Stream stream = connection.newStream(Arrays.asList(
-                    new Header(":method", "POST"),
-                    new Header(":scheme", "https"),
-                    new Header(":authority", uri.getAuthority()),
-                    new Header(":path", "/")
-                ), true);
-                stream.readTimeout().timeout(10, TimeUnit.SECONDS);
-                connection.writeData(stream.getId(), false, new Buffer().writeUtf8("Hello"), 5);
-                connection.writeData(stream.getId(), false, new Buffer(), 0);
-                connection.writeData(stream.getId(), true, new Buffer().writeUtf8("World"), 5);
-                connection.flush();
-
-                assertThat(stream.takeHeaders().get(":status"), is("200"));
-                assertThat(Okio.buffer(stream.getSource()).readUtf8(), is("HelloWorld"));
-            }
-        }
+        assertHttp2EchoAcrossEmptyDataFrame(server.uri());
     }
 
     @Test
