@@ -2,12 +2,20 @@ package scaffolding;
 
 import io.netty.util.ResourceLeakDetector;
 import okhttp3.*;
+import okhttp3.internal.concurrent.TaskRunner;
+import okhttp3.internal.http2.Header;
+import okhttp3.internal.http2.Http2Connection;
+import okhttp3.internal.http2.Http2Stream;
+import okhttp3.internal.platform.Platform;
+import okio.Buffer;
 import okio.BufferedSink;
+import okio.Okio;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
@@ -16,9 +24,14 @@ import java.io.UncheckedIOException;
 import java.lang.management.ManagementFactory;
 import java.net.URI;
 import java.security.KeyStore;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.is;
 
 public class ClientUtils {
 
@@ -104,6 +117,34 @@ public class ClientUtils {
                 return new java.security.cert.X509Certificate[]{};
             }
         };
+    }
+
+    public static void assertHttp2EchoAcrossEmptyDataFrame(URI uri) throws IOException {
+        // Use OkHttp's frame API because a zero-byte RequestBody write can be buffered away.
+        try (SSLSocket socket = (SSLSocket) client.sslSocketFactory().createSocket(uri.getHost(), uri.getPort())) {
+            socket.setSoTimeout(10000);
+            Platform.get().configureTlsExtensions(socket, uri.getHost(), Collections.singletonList(Protocol.HTTP_2));
+            socket.startHandshake();
+            assertThat(Platform.get().getSelectedProtocol(socket), is("h2"));
+
+            try (Http2Connection connection = new Http2Connection.Builder(true, TaskRunner.INSTANCE).socket(socket).build()) {
+                connection.start();
+                Http2Stream stream = connection.newStream(Arrays.asList(
+                    new Header(":method", "POST"),
+                    new Header(":scheme", "https"),
+                    new Header(":authority", uri.getAuthority()),
+                    new Header(":path", "/")
+                ), true);
+                stream.readTimeout().timeout(10, TimeUnit.SECONDS);
+                connection.writeData(stream.getId(), false, new Buffer().writeUtf8("Hello"), 5);
+                connection.writeData(stream.getId(), false, new Buffer(), 0);
+                connection.writeData(stream.getId(), true, new Buffer().writeUtf8("World"), 5);
+                connection.flush();
+
+                assertThat(stream.takeHeaders().get(":status"), is("200"));
+                assertThat(Okio.buffer(stream.getSource()).readUtf8(), is("HelloWorld"));
+            }
+        }
     }
 
     public static boolean isHttp2(Response response) {
