@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
+import static scaffolding.ClientUtils.assertHttp2EchoAcrossEmptyDataFrame;
 import static scaffolding.ClientUtils.call;
 import static scaffolding.ClientUtils.request;
 import static scaffolding.MuAssert.assertEventually;
@@ -32,6 +33,23 @@ import static scaffolding.StringUtils.randomAsciiStringOfLength;
 public class RequestBodyReaderListenerAdapterTest {
     private MuServer server;
     private RecordingRequestBodyListener readListener;
+
+    @Test(timeout = 20000)
+    public void http2ListenerReadsAcrossAnEmptyDataFrame() throws Exception {
+        server = MuServerBuilder.httpsServer()
+            .withHttp2Config(Http2ConfigBuilder.http2Enabled())
+            .addHandler(Method.POST, "/", (request, response, pathParams) -> {
+                AsyncHandle handle = request.handleAsync();
+                readListener = new RecordingRequestBodyListener(handle);
+                handle.setReadListener(readListener);
+            })
+            .start();
+
+        assertHttp2EchoAcrossEmptyDataFrame(server.uri());
+        assertThat(readListener.events, contains(
+            "data received: 5 bytes", "data written",
+            "data received: 5 bytes", "data written", "onComplete"));
+    }
 
     @Test
     public void requestBodiesCanBeReadAsynchronously() throws IOException {

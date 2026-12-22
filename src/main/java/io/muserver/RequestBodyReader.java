@@ -152,8 +152,11 @@ abstract class RequestBodyReader {
                         callback.onComplete(error);
                     };
                     readListener.onDataReceived(content.nioBuffer(), successCalled);
-                } else if (last) {
-                    readListener.onComplete();
+                } else {
+                    if (last) {
+                        readListener.onComplete();
+                    }
+                    // No data was delivered to the listener, so acknowledge the chunk here.
                     callback.onComplete(null);
                 }
             } catch (Exception e) {
