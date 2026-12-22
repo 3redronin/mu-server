@@ -3,10 +3,10 @@ package scaffolding;
 import io.netty.util.ResourceLeakDetector;
 import okhttp3.*;
 import okhttp3.internal.concurrent.TaskRunner;
+import okhttp3.internal.connection.BufferedSocketKt;
 import okhttp3.internal.http2.Header;
 import okhttp3.internal.http2.Http2Connection;
 import okhttp3.internal.http2.Http2Stream;
-import okhttp3.internal.platform.Platform;
 import okio.Buffer;
 import okio.BufferedSink;
 import okio.Okio;
@@ -15,6 +15,7 @@ import org.eclipse.jetty.util.ssl.SslContextFactory;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
@@ -25,7 +26,6 @@ import java.lang.management.ManagementFactory;
 import java.net.URI;
 import java.security.KeyStore;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -123,11 +123,14 @@ public class ClientUtils {
         // Use OkHttp's frame API because a zero-byte RequestBody write can be buffered away.
         try (SSLSocket socket = (SSLSocket) client.sslSocketFactory().createSocket(uri.getHost(), uri.getPort())) {
             socket.setSoTimeout(10000);
-            Platform.get().configureTlsExtensions(socket, uri.getHost(), Collections.singletonList(Protocol.HTTP_2));
+            SSLParameters parameters = socket.getSSLParameters();
+            parameters.setApplicationProtocols(new String[]{"h2"});
+            socket.setSSLParameters(parameters);
             socket.startHandshake();
-            assertThat(Platform.get().getSelectedProtocol(socket), is("h2"));
+            assertThat(socket.getApplicationProtocol(), is("h2"));
 
-            try (Http2Connection connection = new Http2Connection.Builder(true, TaskRunner.INSTANCE).socket(socket).build()) {
+            try (Http2Connection connection = new Http2Connection.Builder(true, TaskRunner.INSTANCE)
+                .socket(BufferedSocketKt.asBufferedSocket(socket), "mu-server request body test").build()) {
                 connection.start();
                 Http2Stream stream = connection.newStream(Arrays.asList(
                     new Header(":method", "POST"),
@@ -141,7 +144,7 @@ public class ClientUtils {
                 connection.writeData(stream.getId(), true, new Buffer().writeUtf8("World"), 5);
                 connection.flush();
 
-                assertThat(stream.takeHeaders().get(":status"), is("200"));
+                assertThat(stream.takeHeaders(false).get(":status"), is("200"));
                 assertThat(Okio.buffer(stream.getSource()).readUtf8(), is("HelloWorld"));
             }
         }
