@@ -1,5 +1,6 @@
 package io.muserver;
 
+import io.netty.buffer.Unpooled;
 import jakarta.ws.rs.ClientErrorException;
 import okhttp3.MediaType;
 import okhttp3.Request;
@@ -19,6 +20,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -26,12 +30,76 @@ import static io.muserver.MuServerBuilder.httpServer;
 import static io.muserver.MuServerBuilder.httpsServer;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
+import static org.junit.Assert.assertThrows;
 import static scaffolding.ClientUtils.*;
 import static scaffolding.MuAssert.assertEventually;
 import static scaffolding.MuAssert.assertNotTimedOut;
 
 public class RequestBodyReaderInputStreamAdapterTest {
     private MuServer server;
+
+    @Test(timeout = 20000)
+    public void http2InputStreamReadsAcrossAnEmptyDataFrame() throws Exception {
+        server = httpsServer()
+            .withHttp2Config(Http2ConfigBuilder.http2Enabled())
+            .addHandler(Method.POST, "/", (request, response, pathParams) -> {
+                try (InputStream body = request.inputStream().get()) {
+                    response.write(new String(Mutils.toByteArray(body, 1024), StandardCharsets.UTF_8));
+                }
+            })
+            .start();
+
+        assertHttp2EchoAcrossEmptyDataFrame(server.uri());
+    }
+
+    @Test
+    public void emptyIntermediateChunksAreAcknowledgedWithoutEndingTheStream() throws Exception {
+        RequestBodyReaderInputStreamAdapter reader = new RequestBodyReaderInputStreamAdapter(100);
+        AtomicLong emptyChunksCompleted = new AtomicLong();
+        DoneCallback completeEmptyChunk = error -> {
+            assertThat(error, is(nullValue()));
+            emptyChunksCompleted.incrementAndGet();
+        };
+        reader.onRequestBodyRead(Unpooled.EMPTY_BUFFER, false, completeEmptyChunk);
+        reader.onRequestBodyRead(Unpooled.EMPTY_BUFFER, false, completeEmptyChunk);
+        assertThat(emptyChunksCompleted.get(), is(2L));
+        assertThat(reader.completed(), is(false));
+
+        reader.onRequestBodyRead(Unpooled.wrappedBuffer(new byte[]{1, 2}), false,
+            error -> assertThat(error, is(nullValue())));
+        InputStream stream = reader.inputStream();
+        assertThat(stream.read(), is(1));
+        byte[] bytes = new byte[1];
+        assertThat(stream.read(bytes, 0, bytes.length), is(1));
+        assertThat(bytes, equalTo(new byte[]{2}));
+
+        reader.onRequestBodyRead(Unpooled.EMPTY_BUFFER, true, completeEmptyChunk);
+        assertThat(stream.read(bytes, 0, bytes.length), is(-1));
+        assertThat(stream.read(), is(-1));
+        assertThat(emptyChunksCompleted.get(), is(3L));
+        assertThat(reader.completed(), is(true));
+    }
+
+    @Test
+    public void readsRemainInterruptibleAfterAnEmptyIntermediateChunk() throws Exception {
+        for (boolean bulk : new boolean[]{false, true}) {
+            RequestBodyReaderInputStreamAdapter reader = new RequestBodyReaderInputStreamAdapter(100);
+            reader.onRequestBodyRead(Unpooled.EMPTY_BUFFER, false, error -> assertThat(error, nullValue()));
+            InputStream stream = reader.inputStream();
+            FutureTask<Integer> read = new FutureTask<>(() -> bulk ? stream.read(new byte[1], 0, 1) : stream.read());
+            Thread thread = new Thread(read);
+            thread.setDaemon(true);
+            thread.start();
+            try {
+                assertEventually(thread::getState, is(Thread.State.WAITING));
+            } finally {
+                thread.interrupt();
+            }
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                () -> read.get(5, TimeUnit.SECONDS));
+            assertThat(failure.getCause(), instanceOf(InterruptedIOException.class));
+        }
+    }
 
     @Test
     public void closingThenCleaningUpCompletesPendingContentOnlyOnce() throws Exception {
